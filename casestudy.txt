@@ -1,0 +1,188 @@
+Part 1: Code enhancement
+
+No validation check is performed on incoming data, whether it is even present or not. And this won't be predictable in production because the server will just throw internal server error.
+
+While adding SKUs no check for uniqueness. This would hamper the entire database management.
+
+One product can exist in multiple warehouses so how can a product be associated with a warehouse id. Again database management issue in production.
+
+No proper http status code, this violates the use of REST api.
+
+
+Correct code:
+
+@app.route('/api/products', methods=['POST'])
+def create_product():
+    data = request.get_json()
+
+    if not data or not all(k in data for k in ["name", "sku", "price", "warehouse_id", "initial_quantity"]):
+        return {"error": "Invalid or missing data"}, 400
+
+    if Product.query.filter_by(sku=data["sku"]).first():
+        return {"error": "SKU already exists"}, 400
+
+    product = Product(
+        name=data["name"],
+        sku=data["sku"],
+        price=data["price"]
+    )
+
+    db.session.add(product)
+    db.session.commit()
+
+    inventory = Inventory.query.filter_by(
+        product_id=product.id,
+        warehouse_id=data["warehouse_id"]
+    ).first()
+
+    if inventory:
+        inventory.quantity += data["initial_quantity"]
+    else:
+        inventory = Inventory(
+            product_id=product.id,
+            warehouse_id=data["warehouse_id"],
+            quantity=data["initial_quantity"]
+        )
+        db.session.add(inventory)
+
+    db.session.commit()
+
+    return {"message": "Product created", "product_id": product.id}, 201
+
+
+
+
+
+Part 2: DB design
+
+Question 1: Can companies share warehouses?
+Assumption: No.
+
+Question 2: Can multiple suppliers supply same product or monopoly has to be there?
+Assumptions: No.
+
+Question 3: Is warehouse to warehouse transfer and tracking allowed or not?
+Assumption: No.
+
+Question 4: Is there some kind of maximum capacity of the warehouse?
+Assumption: Yes
+
+Company table:
+- ID(primary key)
+- Name
+- Created at
+- Updated at
+
+
+Warehouse:
+- ID(primary key)
+- Associated Company ID(Foreign Key)
+- Capacity
+- Associated supplier list(supplier id as foreign key)
+
+Supplier table:
+- ID(Primary key)
+- List of products supplied(each product will have a product id which will act as primary key)
+
+Product:
+- ID(primary key)
+- Company ID(Foreign Key)
+
+Company to warehouse- One to many relationship
+Company to product- One to many relationship
+Company to supplier- One to many relationship
+Product to product- Many to many relationship(because of bundle system)
+Product to warehouse- Many to many relationship.
+Product to supplier- Many to many relationship.
+Warehouse to supplier- Many to many relationship.
+
+
+Part 3- Implementation of API:
+
+Assumptions for test cases:
+1. 0 products in a company.
+2. No supplier for product.
+
+
+
+@app.route("/api/companies/<int:company_id>/alerts/low-stock", methods=["GET"])
+def get_low_stock_alerts(company_id):
+
+    recent_days = 30
+
+    results = (
+        db.session.query(
+            Product.id.label("product_id"),
+            Product.name.label("product_name"),
+            Product.sku,
+            Warehouse.id.label("warehouse_id"),
+            Warehouse.name.label("warehouse_name"),
+            Inventory.quantity.label("current_stock"),
+            Product.low_stock_threshold.label("threshold"),
+            Supplier.id.label("supplier_id"),
+            Supplier.name.label("supplier_name"),
+            Supplier.contact_email
+        )
+        .join(Inventory, Inventory.product_id == Product.id)
+        .join(Warehouse, Warehouse.id == Inventory.warehouse_id)
+        .outerjoin(SupplierProduct, SupplierProduct.product_id == Product.id)
+        .outerjoin(Supplier, Supplier.id == SupplierProduct.supplier_id)
+        .filter(Product.company_id == company_id)
+        .filter(Inventory.quantity < Product.low_stock_threshold)
+        .filter(
+            Product.id.in_(
+                db.session.query(InventoryTransaction.product_id)
+                .filter(
+                    InventoryTransaction.created_at >=
+                    datetime.utcnow() - timedelta(days=recent_days)
+                )
+            )
+        )
+        .all()
+    )
+
+    alerts = []
+
+    for r in results:
+        avg_daily_sales = (
+            db.session.query(
+                func.sum(InventoryTransaction.change_quantity)
+            )
+            .filter(
+                InventoryTransaction.product_id == r.product_id,
+                InventoryTransaction.warehouse_id == r.warehouse_id,
+                InventoryTransaction.change_quantity < 0
+            )
+            .scalar() or 0
+        )
+
+        avg_daily_sales = abs(avg_daily_sales) / recent_days if avg_daily_sales else 0
+
+        days_until_stockout = None
+        if avg_daily_sales > 0:
+            days_until_stockout = int(r.current_stock / avg_daily_sales)
+
+        alerts.append({
+            "product_id": r.product_id,
+            "product_name": r.product_name,
+            "sku": r.sku,
+            "warehouse_id": r.warehouse_id,
+            "warehouse_name": r.warehouse_name,
+            "current_stock": r.current_stock,
+            "threshold": r.threshold,
+            "days_until_stockout": days_until_stockout,
+            "supplier": {
+                "id": r.supplier_id,
+                "name": r.supplier_name,
+                "contact_email": r.contact_email
+            } if r.supplier_id else None
+        })
+
+    return {
+        "alerts": alerts,
+        "total_alerts": len(alerts)
+    }, 200
+
+
+
+
